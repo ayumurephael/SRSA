@@ -60,6 +60,30 @@ AdamW 的峰值学习率为 `3e-4`，3,000 步线性预热后余弦退火至 `3e
 
 `--system` 可选择 F（完整 SRSA）、B（同宽错位对照）、A（关闭重建）、H192/H512（错位历史对照）以及 Kmerge（合并两槽轨迹）。精确分块可由 `--channel-chunk`、`--source-chunk`、`--time-chunk` 和 `--patch-chunk` 调整。数据集成测试使用 `SSTER_INTEGRATION_DATA` 指向生成器的测试规模发行版。采用已发布 TimeRCD 权重的可选测试读取 `AUTHOR_BASELINE_ASSETS`。
 
+### 256 维双流与限时训练
+
+`--system F --stream-width 256` 使用八个独立编码层。两条流各宽 256，时间和关系注意力均为八头（每头 32 维），每头两个 32 维软路由槽。联合表征宽 512，读出为八头（每头 64 维）。G1 门、两个诊断头和遮蔽重建均参与训练，共 29,509,059 个参数。省略宽度开关时，完整模型默认每流 512 维，训练参数共 117,868,227 个。评测与恢复按 checkpoint 保存的配置构建模型。
+
+以下 Bash 数组把同一运行的语料、模型、日程与验证配置保存在一起。将环境变量设为实际路径和本次确定的数值：
+
+```bash
+train_args=(--dataset "$CORPUS" --output "$RUN" --system F --stream-width 256
+  --steps "$STEPS" --warmup "$WARMUP" --interval "$SELECTION_INTERVAL"
+  --recovery-interval "$RECOVERY_INTERVAL" --selection-windows "$SELECTION_WINDOWS"
+  --global-batch "$GLOBAL_BATCH" --microbatch "$MICROBATCH" --eval-batch "$EVAL_BATCH")
+torchrun --standalone --nproc-per-node=6 -m shifted_attention.train "${train_args[@]}" --defer-final-evaluation
+# 在相同运行目录恢复，并执行完整独立校准与合成测试
+torchrun --standalone --nproc-per-node=6 -m shifted_attention.train "${train_args[@]}" --resume
+```
+
+`--recovery-interval` 默认 0。启用后，额外间隔保存含优化器、逐 rank RNG 和消费游标的 `step-XXXXXX.pt` 并更新 `latest.pt`。这些快照的 `checkpoint_kind=recovery`，只在 `--interval` 的选模步或最终步计算选择统计并有资格更新 `best.pt`。使用 `--defer-final-evaluation` 时，`training-complete.json` 记录训练已达计划步数，`complete.json` 在完整独立校准和测试结束后生成。若要先恢复中断训练并继续延期评测，在第一条训练命令末尾加 `--resume`。
+
+`--selection-windows` 默认使用整个既有选择半区。设置窗口数时，程序在同一半区按通道数、直接故障数、故障模式和机制族分层，按各层占比分配最大余数配额。每层按版本化窗口 ID 哈希挑选，再按 ID 排序，成员与训练种子无关。`selection-subset.json` 保存窗口清单、各层配额与 SHA-256；恢复时核对同一子集。选择子集的分数应单列报告，校准和测试仍分别覆盖原完整独立分区。
+
+默认启用编码器与点解码器的激活重计算。实测显存允许时，可在首次启动的参数数组中加入 `--no-checkpoint-blocks` 或 `--no-checkpoint-decoder`；恢复使用同一配置。每次启动后的前五步以及之后的每 50 步记录 UTC 时间戳、当前更新耗时及跨恢复累计训练秒数。累计训练时间排除选择、校准与测试阶段。
+
+`--balance-ranks` 启用同一优化器更新内的定容量 LPT 分配，默认关闭。利用通道数 (N) 和公开索引中的输入压缩字节数 (b) 估计行数 `T=clip((b-760)/(3N+0.65),128,2048)`，按 `(N+3)T(1+N/192+T/3072)` 从高到低分配给当前累计成本最低且有余位的 rank。相同成本按原窗口顺序，相同负载优先较小 rank。每个 rank 取得 `global_batch/world_size` 个窗口。每窗保留原始全局抽取位置，跨语料轮次按其实际轮次产生遮蔽。各 rank 对真正读到的窗口上报位置与索引，快照的 `consumed_indices` 按规范抽取顺序排列，`physical_slots` 记录同一顺序下每窗的 `rank × 每卡窗口数 + 卡内顺序`。完整消费审计同时验证这两份记录。恢复时使用相同的均衡设置。
+
 ## 测评
 
 `srsa-evaluate` 严格加载 checkpoint，在干净输入上运行两个诊断头。TSB-AD 面板、TimeRCD 论文协议及按事件根因排名的命令和数据要求见 [评测说明](BENCHMARKS.md)。

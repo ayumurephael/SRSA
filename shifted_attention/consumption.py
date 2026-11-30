@@ -1,6 +1,7 @@
 """Post-run or sampler-only coverage audit using the generator's private receipts."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import numpy as np
 import torch
 
 from .data import Corpus, atomic_json, build_index
-from .train import id_sequence_digest, prior_indices
+from .train import RANK_BALANCE_VERSION, id_sequence_digest, prior_indices, rank_offsets
 
 
 QUALITY = (
@@ -138,6 +139,19 @@ def audit(dataset, seed, budget, checkpoint_dir=None):
         if (not np.array_equal(actual,expected) or complete["consumed_id_sha256"] != expected_hash
                 or complete["reconstructed_prefix"] != snapshot["reconstructed_prefix"]):
             raise ValueError("recorded consumption differs from sampler or completion marker")
+        if "rank_assignment" in contract:
+            if contract["rank_assignment"] != RANK_BALANCE_VERSION:
+                raise ValueError("unrecognized rank assignment version")
+            slots = snapshot["physical_slots"]
+            world, batch = contract["world"], contract["global_batch"]
+            if slots.shape != (cursor,):
+                raise ValueError("observed physical rank ledger length disagrees with sampler")
+            for start in range(0,cursor,batch):
+                assignment = rank_offsets(corpus.table,actual[start:start+batch],world,batch//world)
+                if not np.array_equal(slots[start:start+batch],np.argsort(assignment.reshape(-1))):
+                    raise ValueError("observed physical rank slots differ from sampler assignment")
+            result["rank_assignment"] = dict(version=RANK_BALANCE_VERSION, verified_visits=int(cursor),
+                physical_slots_sha256=hashlib.sha256(slots.astype("<u4",copy=False).tobytes()).hexdigest())
         result.update(source="completed_training",visits=int(cursor),id_sequence_sha256=expected_hash,
                       reconstructed_prefix=int(snapshot["reconstructed_prefix"]))
         del snapshot

@@ -126,9 +126,12 @@ def main():
     p.add_argument("--windows",type=int,default=200)
     p.add_argument("--checkpoint",type=Path)
     p.add_argument("--system", choices=("F","B","A","H192","H512","Kmerge"), default="F")
+    p.add_argument("--stream-width", type=int, help="Profile an untrained preset at this stream width.")
     args=p.parse_args()
     device=torch.device(args.device)
-    cfg=ModelConfig.for_system(args.system)
+    if args.checkpoint is not None and args.stream_width is not None:
+        p.error("--checkpoint sets the architecture; omit --stream-width")
+    cfg=ModelConfig.for_system(args.system, stream_width=args.stream_width)
     saved=None
     if args.checkpoint is not None:
         saved=torch.load(args.checkpoint,map_location="cpu",weights_only=False)

@@ -67,11 +67,17 @@ class ModelConfig:
         return (0, -1, 1, -2, 2, -4, 4, -8)[:self.relation_heads]
 
     @classmethod
-    def for_system(cls, name):
-        if name == "H192":
-            return cls(system=name, stream_width=192, temporal_heads=6, relation_heads=6,
-                       readout_heads=6, route_dim=32, aux_reconstruction=False)
-        return cls(system=name, aux_reconstruction=name not in ("A", "H512"))
+    def for_system(cls, name, *, stream_width=None):
+        """Production preset. Routing and matching use the same per-head width."""
+        width = stream_width if stream_width is not None else (192 if name == "H192" else 512)
+        heads = 6 if name == "H192" else 8
+        if type(width) is not int or width <= 0 or width % heads:
+            raise ValueError(f"stream_width must be positive and divisible by {heads}")
+        if name in ("H192", "H512") and width != int(name[1:]):
+            raise ValueError(f"{name} has a fixed historical stream width")
+        return cls(system=name, stream_width=width, temporal_heads=heads, relation_heads=heads,
+                   readout_heads=heads, route_dim=width // heads,
+                   aux_reconstruction=name not in ("A", "H192", "H512"))
 
     @classmethod
     def fixture(cls):

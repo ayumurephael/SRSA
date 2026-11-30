@@ -179,6 +179,9 @@ class Corpus(Dataset):
         return self._handles[shard]
 
     def __getitem__(self, index):
+        ordinal = None
+        if isinstance(index, tuple):
+            ordinal, index = index
         r = self.table[index]
         handle = self._handle(int(r["shard"]))
         sample = {}
@@ -190,6 +193,8 @@ class Corpus(Dataset):
             with np.load(io.BytesIO(payload),allow_pickle=False) as data:
                 sample.update({key:torch.from_numpy(data[key]) for key in keys})
         sample["index"] = int(index)
+        if ordinal is not None:
+            sample["ordinal"] = int(ordinal)
         return sample
 
 
@@ -213,6 +218,8 @@ def collate(samples):
         for key in ("channel_valid","R","R_known","E"):
             result[key][j,:c] = s[key]
     result["index"] = torch.tensor([s["index"] for s in samples])
+    if "ordinal" in samples[0]:
+        result["ordinal"] = torch.tensor([s["ordinal"] for s in samples], dtype=torch.int64)
     return result
 
 
@@ -267,3 +274,34 @@ def validation_halves(table, tiny=False):
             half[j] = True
     mask = half[inv.reshape(-1)]
     return np.flatnonzero(mask),np.flatnonzero(~mask)
+
+
+def selection_subset(table, selection, windows):
+    """A seed-independent stratified subset of the established selection half."""
+    if type(windows) is not int or not 0 < windows <= len(selection):
+        raise ValueError(f"selection-windows must be in [1,{len(selection)}]")
+    groups = defaultdict(list)
+    for index in selection:
+        row = table[index]
+        key = tuple(int(row[field]) for field in ("n","k","mode","family"))
+        groups[key].append(int(index))
+    labels = sorted(groups)
+    quotas = apportion([len(groups[key]) for key in labels],windows)
+    version = "srsa-selection-subset-v1"
+    prefix = (version + "|").encode("ascii")
+    def order(index):
+        identity = bytes(table[index]["id"])
+        return hashlib.sha256(prefix + identity).digest(), identity
+    selected, strata = [], []
+    for key, quota in zip(labels,quotas):
+        indices = groups[key]
+        selected.extend(sorted(indices,key=order)[:int(quota)])
+        n,k,mode,family = key
+        strata.append(dict(n=n,k=k,mode=MODES[mode],family=FAMILIES[family],
+                           available=len(indices),selected=int(quota)))
+    indices = np.array(sorted(selected,key=lambda i:bytes(table[i]["id"])),dtype=np.int64)
+    ids = [bytes(table[i]["id"]).decode("ascii") for i in indices]
+    digest = hashlib.sha256("".join(x+"\n" for x in ids).encode("ascii")).hexdigest()
+    return indices, dict(version=version,source_windows=len(selection),selected_windows=len(indices),
+                         id_sha256=digest,id_encoding="ordered ASCII window IDs followed by LF",
+                         strata=strata,window_ids=ids)

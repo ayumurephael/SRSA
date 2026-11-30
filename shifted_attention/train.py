@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -22,7 +22,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from .config import ModelConfig
-from .data import Corpus, atomic_json, build_index, collate, consumption_order, production_edition, validation_halves, MODES
+from .data import Corpus, atomic_json, build_index, collate, consumption_order, production_edition, selection_subset, validation_halves, MODES
 from .model import ShiftedAttentionModel
 from .resources import ResourceMeter,parameter_ledger
 
@@ -162,37 +162,84 @@ def save_checkpoint(path,model,opt,state,config,device):
     barrier()
 
 
+RANK_BALANCE_VERSION = "within-update-lpt-v1"
+
+
+def rank_offsets(records, block, world, effective):
+    """Canonical offsets in physical [rank, local draw] order, as in the six-GPU pilot."""
+    if len(block) != world * effective:
+        raise ValueError("rank balancing requires a complete global batch")
+    n = records["n"][block].astype(np.float64)
+    t = np.clip((records["il"][block].astype(np.float64) - 760) / (3*n + .65), 128., 2048.)
+    cost = (n+3) * t * (1 + n/192 + t/3072)
+    bins = [[] for _ in range(world)]
+    load = np.zeros(world, dtype=np.float64)
+    for offset in np.argsort(-cost, kind="stable"):
+        rank = int(load.argmin())
+        bins[rank].append(int(offset))
+        load[rank] += cost[offset]
+        if len(bins[rank]) == effective:
+            load[rank] = np.inf
+    return np.asarray(bins, dtype=np.int64)
+
+
 class RankIndices:
-    def __init__(self, records, seed, budget, cursor, rank, world, effective):
+    def __init__(self, records, seed, budget, cursor, rank, world, effective, *, balance=False):
         self.records,self.seed,self.budget = records,seed,budget
         self.cursor,self.rank,self.world,self.effective = cursor,rank,world,effective
+        self.balance = balance
 
     def __iter__(self):
         pos=self.cursor
         size=len(self.records)
         epoch=-1
+        batch_size = self.effective * self.world
         while True:
-            for offset in range(self.rank*self.effective,(self.rank+1)*self.effective):
-                generation,idx=divmod(pos+offset,size)
+            # A single update may include the tail of one corpus pass and the head of the next.
+            block = np.empty(batch_size, dtype=np.int64)
+            filled = 0
+            while filled < batch_size:
+                generation, idx = divmod(pos+filled, size)
                 if generation!=epoch:
                     order=consumption_order(self.records,self.seed,min(size,self.budget),generation)
                     epoch=generation
-                yield int(order[idx])
-            pos+=self.world*self.effective
+                take = min(size-idx, batch_size-filled)
+                block[filled:filled+take] = order[idx:idx+take]
+                filled += take
+            if self.balance:
+                offsets = rank_offsets(self.records,block,self.world,self.effective)[self.rank]
+                for offset in offsets:
+                    yield pos+int(offset), int(block[offset])
+            else:
+                begin = self.rank*self.effective
+                yield from map(int,block[begin:begin+self.effective])
+            pos += batch_size
 
 
-def gather_consumed(local_indices, effective):
-    """Restore global sampler order from the coordinates actually read on each rank."""
+def canonical_visits(physical, first_ordinal):
+    """Restore canonical IDs and retain the observed physical slot of every window."""
+    ordinal, indices = physical[...,0], physical[...,1]
+    turns, slots = ordinal.shape
+    inverse = np.argsort(ordinal, axis=1)
+    expected = np.arange(first_ordinal,first_ordinal+turns*slots).reshape(turns,slots)
+    if not np.array_equal(np.take_along_axis(ordinal,inverse,axis=1),expected):
+        raise ValueError("observed sample ordinals are missing, repeated, or assigned to the wrong update")
+    canonical = np.take_along_axis(indices,inverse,axis=1).reshape(-1)
+    return canonical.astype(np.uint32), inverse.reshape(-1).astype(np.uint32)
+
+
+def gather_consumed(local_visits, effective, first_ordinal):
+    """Gather the actual (ordinal, reader index) pairs from each rank after data loading."""
     rank, world = rank_info()
-    local = np.asarray(local_indices,dtype=np.uint32).reshape(-1,effective)
+    local = np.asarray(local_visits,dtype=np.int64).reshape(-1,effective,2)
     parts = [local]
     if world > 1:
         parts = [None]*world
         dist.all_gather_object(parts,local)
     if rank == 0:
-        # [update,rank,window-within-rank] also covers an all-unknown skipped batch.
-        return np.stack(parts,axis=1).reshape(-1)
-    return np.empty(0,dtype=np.uint32)
+        physical = np.stack(parts,axis=1).reshape(-1,effective*world,2)
+        return canonical_visits(physical, first_ordinal)
+    return None, None
 
 
 def id_sequence_digest(table, indices):
@@ -246,6 +293,9 @@ def run(args):
     val=Corpus(args.dataset/"validation")
     test=Corpus(args.dataset/"test")
     select,cal=validation_halves(val.table,tiny=args.fixture)
+    subset = None
+    if args.selection_windows is not None:
+        select, subset = selection_subset(val.table,select,args.selection_windows)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -260,11 +310,16 @@ def run(args):
                   loss_weights=[1.0,1.0,float(config.aux_reconstruction)])
     if edition:
         contract["training_edition"]=edition
+    if args.balance_ranks:
+        contract["rank_assignment"]=RANK_BALANCE_VERSION
+    if subset is not None:
+        contract["selection_subset"]={k:subset[k] for k in ("version","source_windows","selected_windows","id_sha256")}
     latest=args.output/"latest.pt"
     best=args.output/"best.pt"
     cursor=step=empty=0
     best_score=None
     consumed=np.empty(0,dtype=np.uint32)
+    physical_slots=np.empty(0,dtype=np.uint32)
     reconstructed_prefix=0
     counts=np.zeros((129,7,4,3),dtype=np.int64)
     if latest.exists():
@@ -283,6 +338,10 @@ def run(args):
         else:
             meter.state["unmeasured_prefix_windows"]=cursor
         if rank==0:
+            if args.balance_ranks:
+                physical_slots=saved["physical_slots"]
+                if len(physical_slots)!=cursor:
+                    raise ValueError("saved rank assignment ledger does not match sampler cursor")
             if "consumed_indices" in saved:
                 consumed=saved["consumed_indices"]
                 reconstructed_prefix=saved.get("reconstructed_prefix",0)
@@ -299,10 +358,13 @@ def run(args):
             torch.cuda.set_rng_state(r["cuda"],device)
         del saved
     if rank==0:
+        if subset is not None:
+            atomic_json(args.output/"selection-subset.json",subset)
         atomic_json(args.output/"parameter-ledger.json",parameter_ledger(model))
         atomic_json(args.output/"run.json",dict(contract=contract,plan=plan,versions=versions(),model_parameters=sum(
             p.numel() for p in model.parameters()),selection_windows=len(select),calibration_windows=len(cal)))
-    sampler=RankIndices(train.table,args.seed,args.steps*args.global_batch,cursor,rank,world,effective)
+    sampler=RankIndices(train.table,args.seed,args.steps*args.global_batch,cursor,rank,world,effective,
+                        balance=args.balance_ranks)
     loader=DataLoader(train,batch_size=args.microbatch,sampler=sampler,collate_fn=collate,
                       pin_memory=device.type=="cuda",num_workers=args.workers,
                       multiprocessing_context="spawn" if args.workers else None,
@@ -310,18 +372,23 @@ def run(args):
     iterator=iter(loader)
     local_exposure=np.zeros_like(counts)
     local_consumed=[]
+    session_start_step = step
     meter.train()
     while step<args.steps:
+        step_started = perf_counter()
         microbatches=[next(iterator) for _ in range(effective//args.microbatch)]
+        for micro_idx,batch in enumerate(microbatches):
+            if not args.balance_ranks:
+                first = cursor+rank*effective+micro_idx*args.microbatch
+                batch["ordinal"]=torch.arange(first,first+len(batch["index"]))
         meter.count(microbatches)
         valid_cpu=[masks(batch) for batch in microbatches]
         numbers=sum(torch.stack([mask.sum() for mask in m]) for m in valid_cpu).to(device)
         aux_masks=[None]*len(microbatches)
         if config.aux_reconstruction:
             chosen=[]
-            for micro_idx,batch in enumerate(microbatches):
-                start=cursor+rank*effective+micro_idx*args.microbatch
-                passes=[(start+j)//len(train) for j in range(len(batch["index"]))]
+            for batch in microbatches:
+                passes=(batch["ordinal"]//len(train)).tolist()
                 ids=[int(bytes(train.table[int(j)]["id"]),16) for j in batch["index"].tolist()]
                 chosen.append(reconstruction_coordinates(batch,config.patch_width,args.seed,passes,ids,report=True))
             aux_masks=[draw[0].to(device,non_blocking=True) for draw in chosen]
@@ -330,8 +397,8 @@ def run(args):
         reduce_sum(numbers)
         cursor+=args.global_batch
         for batch in microbatches:
+            local_consumed.extend(zip(batch["ordinal"].tolist(),batch["index"].tolist()))
             for i,idx in enumerate(batch["index"].tolist()):
-                local_consumed.append(idx)
                 row=train.table[idx]
                 known=(batch["R"][i]&batch["R_known"][i]&batch["E"][i]&batch["channel_valid"][i]).sum().item()
                 local_exposure[int(row["n"]),int(row["k"]),int(row["mode"])]+= (1,int(row["k"]),known)
@@ -349,7 +416,7 @@ def run(args):
         opt.zero_grad(set_to_none=True)
         logsum=torch.zeros_like(weights)
         for i,(cpu,m_cpu) in enumerate(zip(microbatches,valid_cpu)):
-            batch={k:v.to(device,non_blocking=True) for k,v in cpu.items() if k!="index"}
+            batch={k:v.to(device,non_blocking=True) for k,v in cpu.items() if k not in ("index","ordinal")}
             valid=tuple(m.to(device,non_blocking=True) for m in m_cpu)
             sync=net.no_sync() if world>1 and i+1<len(microbatches) else nullcontext()
             with sync:
@@ -362,7 +429,7 @@ def run(args):
         norm=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
         opt.step()
         step+=1
-        if step<=2 or step%50==0:
+        if step-session_start_step<=5 or step%50==0:
             sums_logged=reduce_sum(logsum)
             loss_logged=sums_logged/numbers.clamp_min(1)
             rates=None
@@ -372,26 +439,37 @@ def run(args):
                            selected_patch_fraction=(proposed-restored)/max(1,eligible),
                            selected_point_fraction=numbers[2].item()/max(1,observed))
             if rank==0:
+                if device.type=="cuda":
+                    torch.cuda.synchronize(device)
+                now = perf_counter()
                 print(json.dumps(dict(step=step,cursor=cursor,lr=rate,bce=loss_logged[:2].tolist(),
+                                      recorded_at_utc=datetime.now(timezone.utc).isoformat(),
+                                      step_seconds=now-step_started,
+                                      cumulative_training_seconds=meter.state["training_seconds"]+now-meter.train_start,
                                       reconstruction_mse=float(loss_logged[2]) if config.aux_reconstruction else None,
                                       mask_statistics=rates,
                                       task_order=["RCA","TSAD"]+(["reconstruction"] if config.aux_reconstruction else []),
                                       sums=sums_logged.tolist(),counts=numbers.tolist(),grad_norm=float(norm))),flush=True)
-        if step%args.interval==0 or step==args.steps:
+        select_due = step%args.interval==0 or step==args.steps
+        if select_due or (args.recovery_interval and step%args.recovery_interval==0):
             meter.pause_train()
-            summary=validate(model,val,select,args.output/f"selection-{step:06d}.json",device,
-                             args.eval_batch,args.workers,purpose="selection")
-            score=summary["selection_score"]
-            if score is None and not args.fixture:
-                raise ValueError("undefined checkpoint-selection statistic")
-            wins=best_score is None or (score is not None and score>best_score)
-            if wins:
-                best_score=score if score is not None else 0.0
+            summary, wins = None, False
+            if select_due:
+                summary=validate(model,val,select,args.output/f"selection-{step:06d}.json",device,
+                                 args.eval_batch,args.workers,purpose="selection")
+                score=summary["selection_score"]
+                if score is None and not args.fixture:
+                    raise ValueError("undefined checkpoint-selection statistic")
+                wins=best_score is None or (score is not None and score>best_score)
+                if wins:
+                    best_score=score if score is not None else 0.0
             counts+=reduce_sum(torch.as_tensor(local_exposure,device=device)).cpu().numpy()
             local_exposure.fill(0)
-            recent=gather_consumed(local_consumed,effective)
+            recent,slots=gather_consumed(local_consumed,effective,cursor-len(local_consumed)*world)
             if rank==0:
                 consumed=np.concatenate((consumed,recent))
+                if args.balance_ranks:
+                    physical_slots=np.concatenate((physical_slots,slots))
                 if len(consumed)!=cursor:
                     raise ValueError("observed consumption count differs from global sampler cursor")
             local_consumed.clear()
@@ -399,8 +477,11 @@ def run(args):
             if rank==0:
                 atomic_json(args.output/"performance.json",measured)
             state=dict(step=step,cursor=cursor,empty=empty,best_score=best_score,selection=summary,
+                       checkpoint_kind="selection" if select_due else "recovery",
                        exposure=counts,contract=contract,consumed_indices=consumed,
                        reconstructed_prefix=reconstructed_prefix,resources=dict(meter.state))
+            if args.balance_ranks and rank==0:
+                state["physical_slots"]=physical_slots
             snapshot=args.output/f"step-{step:06d}.pt"
             save_checkpoint(snapshot,model,opt,state,config,device)
             if rank==0:
@@ -409,6 +490,14 @@ def run(args):
             barrier()
             model.train()
             meter.train()
+    if args.defer_final_evaluation:
+        if rank == 0 and not (args.output/"complete.json").exists():
+            atomic_json(args.output/"training-complete.json",dict(step=step,consumed=cursor,
+                        best_score=best_score,best_checkpoint="best.pt",final_evaluation="deferred"))
+        barrier()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        return
     selected=torch.load(best,map_location="cpu",weights_only=False)
     check_checkpoint_contract(selected,contract)
     model.load_state_dict(selected["model"])
@@ -430,14 +519,22 @@ def run(args):
                     consumed_id_encoding="one ASCII window ID plus LF per consumed position",
                     reconstructed_prefix=reconstructed_prefix,
                     threshold=calibration["threshold"],root_map=result["root_map"],point_ap=result["point_ap"]))
+        if (args.output/"training-complete.json").exists():
+            atomic_json(args.output/"training-complete.json",dict(step=step,consumed=cursor,
+                        best_score=best_score,best_checkpoint="best.pt",final_evaluation="complete"))
     barrier()
     if dist.is_initialized():
         dist.destroy_process_group()
 
 
 def training_config(args):
-    config = ModelConfig.fixture() if args.fixture else ModelConfig.for_system(args.system)
-    overrides = {name: getattr(args,name) for name in ("aux_reconstruction",) if getattr(args,name) is not None}
+    stream_width = getattr(args, "stream_width", None)
+    if args.fixture and stream_width is not None:
+        raise ValueError("--stream-width is for production models; --fixture uses a fixed test model")
+    config = (ModelConfig.fixture() if args.fixture
+              else ModelConfig.for_system(args.system, stream_width=stream_width))
+    overrides = {name: getattr(args,name) for name in ("aux_reconstruction", "checkpoint_blocks", "checkpoint_decoder")
+                 if getattr(args,name,None) is not None}
     for arg, field in (("patch_chunk","patch_chunk_size"),("source_chunk","source_chunk_size"),
                        ("channel_chunk","channel_chunk_size"),("time_chunk","time_chunk_size")):
         value = getattr(args,arg)
@@ -455,10 +552,16 @@ def training_plan(args, world, config):
         raise ValueError("invalid warmup or worker count")
     if args.global_batch%(world*args.microbatch):
         raise ValueError("global batch must be divisible by world size times physical microbatch")
+    if getattr(args,"recovery_interval",0)<0 or (getattr(args,"selection_windows",None) is not None and args.selection_windows<=0):
+        raise ValueError("Invalid recovery interval or selection subset size")
     return dict(architecture_id=config.architecture_id,system=args.system,world_size=world,steps=args.steps,
                 warmup_steps=args.warmup,global_batch=args.global_batch,microbatch=args.microbatch,
                 accumulation=args.global_batch//(world*args.microbatch),scheduled_windows=args.steps*args.global_batch,
                 checkpoint_interval=args.interval,lr_peak=3e-4,lr_end=3e-5,mask_version=MASK_VERSION,
+                recovery_interval=getattr(args,"recovery_interval",0),
+                balance_ranks=getattr(args,"balance_ranks",False),
+                selection_windows=getattr(args,"selection_windows",None),
+                defer_final_evaluation=getattr(args,"defer_final_evaluation",False),
                 aux_reconstruction=config.aux_reconstruction,model_config=asdict(config))
 
 
@@ -470,8 +573,15 @@ def main():
     p.add_argument("--steps",type=int,default=30000)
     p.add_argument("--warmup",type=int,default=3000)
     p.add_argument("--interval",type=int,default=2000)
+    p.add_argument("--recovery-interval",type=int,default=0,
+                   help="Also publish resumable snapshots on this cadence, without selection; zero disables.")
+    p.add_argument("--selection-windows",type=int,help="Select checkpoints on a fixed stratified subset of the selection half.")
+    p.add_argument("--defer-final-evaluation",action="store_true",
+                   help="Finish after last selection and checkpoint; resume without this flag for calibration and test.")
     p.add_argument("--global-batch",type=int,default=24)
     p.add_argument("--microbatch",type=int,default=1)
+    p.add_argument("--balance-ranks",action="store_true",
+                   help="Redistribute only within each global update using fixed-capacity LPT.")
     p.add_argument("--eval-batch",type=int,default=1)
     p.add_argument("--workers",type=int,default=2)
     p.add_argument("--patch-chunk",type=int)
@@ -480,9 +590,15 @@ def main():
     p.add_argument("--channel-chunk",type=int)
     p.add_argument("--time-chunk",type=int)
     p.add_argument("--system",choices=["F","B","A","H192","H512","Kmerge"],default="F")
+    p.add_argument("--stream-width", type=int,
+                   help="Width of each stream; full SRSA defaults to 512. The route dimension is width per head.")
     p.add_argument("--resume",action="store_true")
     p.add_argument("--fixture",action="store_true",help="Use tiny test architecture and corpus")
     p.add_argument("--aux-reconstruction",action=argparse.BooleanOptionalAction,default=None)
+    p.add_argument("--checkpoint-blocks", action=argparse.BooleanOptionalAction, default=None,
+                   help="Rematerialize encoder blocks during backward (enabled by default).")
+    p.add_argument("--checkpoint-decoder", action=argparse.BooleanOptionalAction, default=None,
+                   help="Rematerialize chunks of the point decoder during backward (enabled by default).")
     p.add_argument("--print-plan",action="store_true",help="Show resolved settings without allocating a GPU")
     args=p.parse_args()
     if args.print_plan:

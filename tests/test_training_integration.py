@@ -151,7 +151,7 @@ def test_spawn_workers_read_real_tar_train_and_evaluation(corpus,tmp_path,monkey
     assert result["step"]==1 and result["consumed"]==4 and result["point_ap"] is not None
 
 
-def test_two_rank_single_rank_parity(corpus,single,tmp_path):
+def launch_two_ranks(cli, tmp_path):
     # Use the same env:// rendezvous as torchrun. Launching ranks directly also
     # works on Windows wheels with a TCPStore but without the elastic libuv backend.
     if not torch.distributed.is_gloo_available():
@@ -167,7 +167,7 @@ def test_two_rank_single_rank_parity(corpus,single,tmp_path):
             log_handles.append(f)
             env={**launch_env(),"MASTER_ADDR":"127.0.0.1","MASTER_PORT":port,
                  "WORLD_SIZE":"2","RANK":str(rank),"LOCAL_RANK":str(rank)}
-            workers.append(subprocess.Popen(command(corpus,tmp_path),env=env,stdout=f,stderr=f))
+            workers.append(subprocess.Popen(cli,env=env,stdout=f,stderr=f))
         for rank,worker in enumerate(workers):
             status=worker.wait(timeout=150)
             assert status==0,(tmp_path/f"rank-{rank}.log").read_text(errors="replace")[-3000:]
@@ -178,6 +178,10 @@ def test_two_rank_single_rank_parity(corpus,single,tmp_path):
             worker.wait()
         for f in log_handles:
             f.close()
+
+
+def test_two_rank_single_rank_parity(corpus,single,tmp_path):
+    launch_two_ranks(command(corpus,tmp_path),tmp_path)
     a=torch.load(single/"latest.pt",weights_only=False)
     b=torch.load(tmp_path/"latest.pt",weights_only=False)
     assert b["contract"]["world"]==2 and len(b["rng"])==2
@@ -196,3 +200,46 @@ def test_two_rank_single_rank_parity(corpus,single,tmp_path):
     # Null-gradient directions can differ slightly after Adam's epsilon scaling.
     for name,tensor in a["model"].items():
         torch.testing.assert_close(tensor,b["model"][name],rtol=1e-4,atol=1e-4,msg=name)
+
+
+def test_balanced_two_rank_resume_across_corpus_boundary(corpus,tmp_path):
+    import numpy as np
+    from shifted_attention.consumption import audit
+
+    size=len(Corpus(corpus/"train"))
+    batch=10
+    if size!=48:
+        pytest.skip("cross-pass fixture requires the 48-window verification release")
+    steps=size//batch+1
+    reference,balanced,restarted=(tmp_path/k for k in ("plain","balanced","resume"))
+    for path in (reference,balanced,restarted):
+        path.mkdir()
+    def cli(out):
+        return [*command(corpus,out),"--global-batch",str(batch),"--steps",str(steps),
+                "--recovery-interval",str(steps-1),"--selection-windows","8","--interval",str(steps)]
+    def logs(lines):
+        return [item for line in lines.splitlines() if line.startswith("{")
+                and "counts" in (item:=json.loads(line))]
+    plain_run=subprocess.run(cli(reference),env=launch_env(),check=True,capture_output=True,text=True,timeout=240)
+    launch_two_ranks([*cli(balanced),"--balance-ranks"],balanced)
+    plain_log=logs(plain_run.stdout)
+    balanced_log=logs((balanced/"rank-0.log").read_text(errors="replace"))
+    assert len(plain_log)==len(balanced_log)==steps
+    for a,b in zip(plain_log,balanced_log):
+        assert a["counts"]==b["counts"] and a["mask_statistics"]==b["mask_statistics"]
+        assert a["bce"]==pytest.approx(b["bce"],abs=2e-4)
+        assert a["reconstruction_mse"]==pytest.approx(b["reconstruction_mse"],rel=2e-4,abs=2e-4)
+    recovery=balanced/f"step-{steps-1:06d}.pt"
+    shutil.copyfile(recovery,restarted/"latest.pt")
+    launch_two_ranks([*cli(restarted),"--balance-ranks","--resume"],restarted)
+    plain,first,second=[torch.load(p/"latest.pt",weights_only=False) for p in (reference,balanced,restarted)]
+    assert "rank_assignment" not in plain["contract"] and first["contract"]["rank_assignment"]=="within-update-lpt-v1"
+    assert np.array_equal(first["physical_slots"],second["physical_slots"])
+    assert np.any(first["physical_slots"]!=np.arange(steps*batch)%batch)
+    assert np.array_equal(first["consumed_indices"],plain["consumed_indices"])
+    assert np.array_equal(first["consumed_indices"],second["consumed_indices"])
+    assert all(torch.equal(first["model"][name],tensor) for name,tensor in second["model"].items())
+    assert all(json.loads((p/"complete.json").read_text())["consumed_id_sha256"]==
+               json.loads((reference/"complete.json").read_text())["consumed_id_sha256"] for p in (balanced,restarted))
+    result=audit(corpus,17,steps*batch,balanced)
+    assert result["rank_assignment"]["verified_visits"]==steps*batch

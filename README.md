@@ -46,11 +46,12 @@ with torch.inference_mode():
 
 ## 训练与恢复
 
-语料根目录包含已发布的 `train/`、`validation/`、`test/`。各分区的 `_SUCCESS`、`audit.json`、清单及分片必须来自同一发行版。训练端校验发行信息并利用索引按窗口读取；首读索引的目录需可写。数据契约和生成工具见 [Data-Generator](https://github.com/ayumurephael/Data-Generator) 与 [数据读取器](shifted_attention/data.py)。本轮使用 168 万窗的 `round1-1680k-v1`，每种宽度 240,000 个训练窗。
+正式语料使用 Data-Generator 的 `replacement-2016k-v2`。七种通道宽度各有 288,000 个训练窗，共 2,016,000 窗。须待根目录 `COMPLETE.json` 生成后启动，训练器核对生成来源、训练清单和冻结的验证、测试及校准版本。通过 `SRSA_INDEX_CACHE` 可将可重建的索引写入独立目录。历史 `round1-1680k-v1` 仍按原采样与调度复现。新版训练使用独立的空输出目录。[发行生成器](https://github.com/ayumurephael/Data-Generator)
 
 ```bash
 python presets/srsa256/run.py --print-plan
-export CORPUS=/path/to/round1-1680k-v1
+export CORPUS=/data1/zhangchen/2026-12-04/release-2016k-data-generator
+export SRSA_INDEX_CACHE=/data1/zhangchen/2026-12-04/reader-cache
 export OUTPUT=/path/to/srsa256/checkpoints/seed-17
 python presets/srsa256/run.py
 # 训练中断后，从同一 OUTPUT 的最新完整检查点恢复
@@ -67,7 +68,7 @@ python presets/srsa256/run.py --resume
 
 `--system F --stream-width 256` 使用八个独立编码层。两条流各宽 256，时间和关系注意力均为八头（每头 32 维），每头两个 32 维软路由槽。联合表征宽 512，读出为八头（每头 64 维）。G1 门、两个诊断头和遮蔽重建均参与训练，共 29,509,059 个参数。省略宽度开关时，完整模型默认每流 512 维，训练参数共 117,868,227 个。评测与恢复按 checkpoint 保存的配置构建模型。
 
-正式启动器从配方逐项传入参数，保留八层编码器的激活重计算，关闭逐点解码器的重计算，开启 rank 均衡和遮蔽重建。训练在装有 `flock` 的 Linux 单节点使用六张可见 GPU。只查看计划可在 CPU 环境运行。
+正式启动器从配方逐项传入参数，对新发行版启用八层编码器和逐点解码器的激活重计算，按长窗训练配置分块，开启 rank 均衡和遮蔽重建。训练在装有 `flock` 的 Linux 单节点使用六张可见 GPU。只查看计划可在 CPU 环境运行。
 
 通用 CLI 的 `--recovery-interval` 默认 0。启用后，额外间隔保存含优化器、逐 rank RNG 和消费游标的 `step-XXXXXX.pt` 并更新 `latest.pt`。这些快照的 `checkpoint_kind=recovery`，只在 `--interval` 的选模步或最终步计算选择统计并有资格更新 `best.pt`。使用通用 CLI 的 `--defer-final-evaluation` 时，`training-complete.json` 记录训练已达计划步数，`complete.json` 在完整独立校准和测试结束后生成。
 
@@ -75,7 +76,9 @@ python presets/srsa256/run.py --resume
 
 默认启用编码器与点解码器的激活重计算。实测显存允许时，可在首次启动的参数数组中加入 `--no-checkpoint-blocks` 或 `--no-checkpoint-decoder`；恢复使用同一配置。每次启动后的前五步以及之后的每 50 步记录 UTC 时间戳、当前更新耗时及跨恢复累计训练秒数。累计训练时间排除选择、校准与测试阶段。
 
-`--balance-ranks` 启用同一优化器更新内的定容量 LPT 分配，默认关闭。利用通道数 (N) 和公开索引中的输入压缩字节数 (b) 估计行数 `T=clip((b-760)/(3N+0.65),128,2048)`，按 `(N+3)T(1+N/192+T/3072)` 从高到低分配给当前累计成本最低且有余位的 rank。相同成本按原窗口顺序，相同负载优先较小 rank。每个 rank 取得 `global_batch/world_size` 个窗口。每窗保留原始全局抽取位置，跨语料轮次按其实际轮次产生遮蔽。各 rank 对真正读到的窗口上报位置与索引，快照的 `consumed_indices` 按规范抽取顺序排列，`physical_slots` 记录同一顺序下每窗的 `rank × 每卡窗口数 + 卡内顺序`。完整消费审计同时验证这两份记录。恢复时使用相同的均衡设置。
+新版训练在预算内按原配方／持续扩展和健康／故障分配窗口，再按通道数、故障数和模式、指定模板与强度、主故障持续区间和物理窗宽细分。各层按库存比例分配整数名额，每轮无放回。相邻的同类入选样本分散至训练进度的四个部分，各部分内部打散。30,000 步、全局批量 24 共用 720,000 个窗口；原配方健康／故障分别为 120,000／480,000，持续扩展健康／故障分别为 24,000／96,000。窗口配额和有效监督点数可通过 `python -m shifted_attention.consumption --dataset "$CORPUS" --seed 17 --budget 720000 --output sampling.json` 核查。
+
+新版 `--balance-ranks` 使用清单中的实际保留行数 T、通道数和当前模型配置估算双视图计算量。稀疏采样后 T 可以小于物理窗宽 w，完整的 4,096／8,192 行会进入模型。每个全局批次选定后，程序仅调整 24 窗在六卡内的位置；每卡四窗。较大 microbatch 会计入两个轴上的补齐开销。检查点保存规范抽取顺序及实际物理卡位，恢复时校验数据清单、采样和调度版本。
 
 ## 测评
 

@@ -1,4 +1,4 @@
-"""Launch or inspect the published single-node, six-GPU SRSA-256 recipe."""
+"""Launch or inspect the published single-node SRSA-256 recipe on four or six GPUs."""
 import argparse
 import json
 import os
@@ -21,6 +21,8 @@ def arguments_for_release(recipe, dataset):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--nproc-per-node", type=int, choices=(4, 6), default=6,
+                        help="DDP ranks on this node (one per visible GPU, default 6)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--print-plan", action="store_true")
     modes.add_argument("--resume", action="store_true")
@@ -32,14 +34,14 @@ def main():
     arguments = arguments_for_release(recipe, environment.get("CORPUS"))
     if mode.print_plan:
         return subprocess.run([sys.executable, *train, "--print-plan", *arguments],
-                              env=dict(environment, WORLD_SIZE="6")).returncode
+                              env=dict(environment, WORLD_SIZE=str(mode.nproc_per_node))).returncode
     if not environment.get("CORPUS") or not environment.get("OUTPUT"):
         parser.error("set CORPUS to the pretraining release and OUTPUT to the checkpoint directory")
     output = Path(environment["OUTPUT"])
     output.mkdir(parents=True, exist_ok=True)
     # Match the production launcher's exclusive single-node output lock.
     command = ["flock", "-n", str(output / ".training.lock"), sys.executable,
-               "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=6",
+               "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={mode.nproc_per_node}",
                *train, "--dataset", environment["CORPUS"], "--output", str(output),
                *arguments]
     if mode.resume:

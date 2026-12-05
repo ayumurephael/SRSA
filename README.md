@@ -58,6 +58,14 @@ python presets/srsa256/run.py
 python presets/srsa256/run.py --resume
 ```
 
+201.6 万窗发行版的六卡加速配置使用 `--execution-profile wide-tiles-v1`。在独立的新输出目录中启动时执行：
+
+```bash
+python presets/srsa256/run.py --nproc-per-node 6 --execution-profile wide-tiles-v1
+```
+
+查看配置可追加 `--print-plan`，接续已有完整快照时追加 `--resume`。该配置将接收通道、源位置、查询时间和解码 patch 的分块大小依次设为 64、512、256、64。它使用正式配方的 BF16/FP32 运算、编码与解码激活重计算、全局分母和原始采样顺序。浮点加法的顺序会随分块改变。`run.json` 的 `plan.execution_model_config` 和快照的 `execution_model_config` 记录实际分块。`contract.model_config` 记录用于严格校验的基础配方。部署时核对每个逻辑 rank 可能分配到的最大训练形状，以及验证批量 2 的峰值显存。
+
 默认六卡，每卡累积 4 个单窗微批。四卡时，设置四个可见设备并运行 `python presets/srsa256/run.py --nproc-per-node 4`，每卡累积 6 个单窗微批。查看计划和断点恢复时传入相同的卡数。两种配方每次更新均使用 24 窗。30,000 次更新计划使用 720,000 个窗口。干净视图计算根因 BCE 和逐点异常 BCE；共享参数的另一视图在每个通道独立以 0.15 的概率遮整块，必要时均匀恢复一块，仅在被遮且原来实测的标量上计算 MSE。每项按此次全局更新的有效元素数分别归一化，三个系数均为 1。空分母的项贡献零。两个视图共享相同的原始窗口。
 
 正式配方使用 seed 17，验证批量为 2，每个 rank 使用 1 个数据加载 worker。AdamW 的峰值学习率为 `3e-4`，3,000 步线性预热后余弦退火至 `3e-5`，betas 为 (0.9, 0.95)，权重衰减 0.05，梯度全局范数裁剪为 1。每 1,000 步保存可恢复快照，在第 8,000、16,000、24,000、30,000 步用完整的 168,000 窗选择集更新最佳模型。随后使用 168,000 窗独立校准集及 336,000 窗合成测试集。程序核对配置、语料、日程和分布式设置。`run.json`、`parameter-ledger.json`、`performance.json` 和 `complete.json` 分别记录计划、参数、资源与最终结果。

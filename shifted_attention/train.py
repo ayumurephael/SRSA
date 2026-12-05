@@ -252,6 +252,16 @@ def check_checkpoint_contract(saved, contract):
         raise ValueError("checkpoint resume contract differs from saved data, schedule, world or architecture")
 
 
+def execution_config(config, profile):
+    """Select implementation tile sizes while keeping the saved training contract intact."""
+    if profile == "recipe":
+        return config
+    if profile != "wide-tiles-v1" or config.system != "F":
+        raise ValueError("wide-tiles-v1 supports the full SRSA system F only")
+    return replace(config, channel_chunk_size=64, source_chunk_size=512,
+                   time_chunk_size=256, patch_chunk_size=64)
+
+
 def run(args):
     from .validation import validate
 
@@ -286,7 +296,8 @@ def run(args):
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    model=ShiftedAttentionModel(config).to(device)
+    runtime_config = execution_config(config, getattr(args, "execution_profile", "recipe"))
+    model=ShiftedAttentionModel(runtime_config).to(device)
     opt=torch.optim.AdamW(model.decay_parameter_groups(.05),lr=3e-4,betas=(.9,.95),eps=1e-8)
     net=DistributedDataParallel(model,device_ids=[local] if device.type=="cuda" else None,
                                 broadcast_buffers=False) if world>1 else model
@@ -466,6 +477,7 @@ def run(args):
             if rank==0:
                 atomic_json(args.output/"performance.json",measured)
             state=dict(step=step,cursor=cursor,empty=empty,best_score=best_score,selection=summary,
+                       execution_profile=plan["execution_profile"],execution_model_config=asdict(runtime_config),
                        checkpoint_kind="selection" if select_due else "recovery",
                        exposure=counts,contract=contract,consumed_indices=consumed,
                        reconstructed_prefix=reconstructed_prefix,resources=dict(meter.state))
@@ -551,7 +563,9 @@ def training_plan(args, world, config):
                 balance_ranks=getattr(args,"balance_ranks",False),
                 selection_windows=getattr(args,"selection_windows",None),
                 defer_final_evaluation=getattr(args,"defer_final_evaluation",False),
-                aux_reconstruction=config.aux_reconstruction,model_config=asdict(config))
+                aux_reconstruction=config.aux_reconstruction,model_config=asdict(config),
+                execution_profile=getattr(args,"execution_profile","recipe"),
+                execution_model_config=asdict(execution_config(config,getattr(args,"execution_profile","recipe"))))
 
 
 def main():
@@ -578,6 +592,9 @@ def main():
     p.add_argument("--device",default="cuda")
     p.add_argument("--channel-chunk",type=int)
     p.add_argument("--time-chunk",type=int)
+    p.add_argument("--execution-profile",choices=("recipe","wide-tiles-v1"),default="recipe",
+                   help="Select runtime tiles independently of the checkpoint contract; all model weights, "
+                        "precision, masks, losses and checkpointing flags retain their recipe settings.")
     p.add_argument("--system",choices=["F","B","A","H192","H512","Kmerge"],default="F")
     p.add_argument("--stream-width", type=int,
                    help="Width of each stream; full SRSA defaults to 512. The route dimension is width per head.")

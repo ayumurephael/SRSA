@@ -23,7 +23,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nproc-per-node", type=int, choices=(4, 6), default=6,
                         help="DDP ranks on this node (one per visible GPU, default 6)")
-    parser.add_argument("--execution-profile",choices=("recipe","wide-tiles-v1"),default="recipe",
+    parser.add_argument("--execution-profile",choices=("recipe","wide-tiles-v1","guarded-lag-v1"),default="recipe",
                         help="Use wider operator tiles for training and evaluation on admitted GPUs.")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--print-plan", action="store_true")
@@ -34,7 +34,14 @@ def main():
     environment = dict(os.environ, OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                        OMP_NUM_THREADS="1", PYTHONUNBUFFERED="1")
     arguments = arguments_for_release(recipe, environment.get("CORPUS"))
-    if mode.execution_profile != "recipe":
+    if mode.execution_profile == "guarded-lag-v1":
+        policy_file=Path(__file__).resolve().with_name("h100-six-expanded.json")
+        policy=json.loads(policy_file.read_text(encoding="utf8"))
+        if mode.nproc_per_node!=6:
+            parser.error("guarded-lag-v1 requires six qualified GPUs")
+        arguments.extend(["--execution-profile","adaptive-lag-v1","--view-policy",str(policy_file),
+                          "--activation-extra-gib",*map(str,policy["activation_extra_gib"])])
+    elif mode.execution_profile != "recipe":
         arguments.extend(("--execution-profile",mode.execution_profile))
     if mode.print_plan:
         return subprocess.run([sys.executable, *train, "--print-plan", *arguments],

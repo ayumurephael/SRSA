@@ -151,7 +151,7 @@ def test_spawn_workers_read_real_tar_train_and_evaluation(corpus,tmp_path,monkey
     assert result["step"]==1 and result["consumed"]==4 and result["point_ap"] is not None
 
 
-def launch_two_ranks(cli, tmp_path):
+def launch_two_ranks(cli, tmp_path, world=2):
     # Use the same env:// rendezvous as torchrun. Launching ranks directly also
     # works on Windows wheels with a TCPStore but without the elastic libuv backend.
     if not torch.distributed.is_gloo_available():
@@ -162,11 +162,11 @@ def launch_two_ranks(cli, tmp_path):
     workers=[]
     log_handles=[]
     try:
-        for rank in range(2):
+        for rank in range(world):
             f=open(tmp_path/f"rank-{rank}.log","wb")
             log_handles.append(f)
             env={**launch_env(),"MASTER_ADDR":"127.0.0.1","MASTER_PORT":port,
-                 "WORLD_SIZE":"2","RANK":str(rank),"LOCAL_RANK":str(rank)}
+                 "WORLD_SIZE":str(world),"RANK":str(rank),"LOCAL_RANK":str(rank)}
             workers.append(subprocess.Popen(cli,env=env,stdout=f,stderr=f))
         for rank,worker in enumerate(workers):
             status=worker.wait(timeout=150)
@@ -243,3 +243,42 @@ def test_balanced_two_rank_resume_across_corpus_boundary(corpus,tmp_path):
                json.loads((reference/"complete.json").read_text())["consumed_id_sha256"] for p in (balanced,restarted))
     result=audit(corpus,17,steps*batch,balanced)
     assert result["rank_assignment"]["verified_visits"]==steps*batch
+
+
+def test_guarded_six_rank_updates_and_resume(corpus,tmp_path):
+    import numpy as np
+    from shifted_attention.view_receipt import pack_receipt
+    policy = Path(__file__).resolve().parents[1]/"presets/srsa256/h100-six-expanded.json"
+    cli = [sys.executable,"-m","shifted_attention.train","--fixture","--device","cpu","--workers","0",
+           "--dataset",str(corpus),"--steps","2","--warmup","1","--interval","2","--recovery-interval","1",
+           "--global-batch","24","--microbatch","1","--eval-batch","2","--balance-ranks","--aux-reconstruction",
+           "--execution-profile","adaptive-lag-v1","--defer-final-evaluation"]
+    guarded = ["--view-policy",str(policy),"--activation-extra-gib","6","6","6","6","6","0"]
+    out=tmp_path/"six"
+    launch_two_ranks(cli+guarded+["--output",str(out)],tmp_path,world=6)
+    state=torch.load(out/"latest.pt",map_location="cpu",weights_only=False)
+    receipt=state["view_receipt"]
+    assert len(state["consumed_indices"])==state["resources"]["training_windows"]==48
+    assert state["exposure"][:,:,:,0].sum()==48
+    assert receipt["addresses"].shape==(48,2) and np.any(receipt["addresses"][:,0]!=receipt["addresses"][:,1])
+    assert pack_receipt(receipt["policy"], state["consumed_indices"],receipt["addresses"],
+                        receipt["phase_codes"])["sha256"]==receipt["sha256"]
+    reference=tmp_path/"reference"
+    subprocess.run(cli+["--output",str(reference)],env=launch_env(),check=True,timeout=150)
+    control=torch.load(reference/"latest.pt",weights_only=False)
+    assert np.array_equal(state["consumed_indices"],control["consumed_indices"])
+    assert np.array_equal(state["exposure"],control["exposure"])
+    for key in ("training_rows","training_windows","masked_reconstruction_patches","auxiliary_encoder_gemm_flops",
+                "auxiliary_decoder_gemm_flops","supervised_forward_gemm_flops"):
+        assert state["resources"][key]==control["resources"][key]
+    for key,expected in control["model"].items():
+        torch.testing.assert_close(state["model"][key],expected,rtol=5e-4,atol=3e-5)
+    resumed=tmp_path/"resume"
+    resumed.mkdir()
+    shutil.copy2(out/"step-000001.pt",resumed/"latest.pt")
+    launch_two_ranks(cli+guarded+["--output",str(resumed),"--resume"],tmp_path,world=6)
+    replay=torch.load(resumed/"latest.pt",weights_only=False)
+    assert replay["view_receipt"]["sha256"]==receipt["sha256"]
+    assert np.array_equal(replay["exposure"],state["exposure"])
+    for key,expected in state["model"].items():
+        torch.testing.assert_close(replay["model"][key],expected,rtol=1e-5,atol=1e-7)

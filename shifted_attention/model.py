@@ -265,7 +265,7 @@ class SRSA(nn.Module):
                  for i in range(0,max(1,len(memory)),stride)]
         return torch.stack(terms).sum()
 
-    def forward(self, values, observed, time, channel_valid, row_valid=None, reconstruction_mask=None):
+    def forward(self, values, observed, time, channel_valid, row_valid=None, reconstruction_mask=None, *, reconstruction_only=False):
         """Return logits and validity. Invalid logits are neutral placeholders.
 
         For scores use where(valid, sigmoid(logits), 0), preserving all benchmark
@@ -277,6 +277,11 @@ class SRSA(nn.Module):
         else:
             tokens, valid, observed_pad = self.tokenize(values, observed, time, channel_valid, row_valid)
             pos = None
+        if reconstruction_only:
+            if reconstruction_mask is None or not self.config.aux_reconstruction:
+                raise ValueError("a masked-only view requires a reconstruction mask and head")
+            return {"reconstruction_sse": self._reconstruction_sum(
+                tokens, valid, reconstruction_mask, values, observed_pad, time, row_valid, pos)}
         encoded = self.encode(tokens, valid, valid)
         policy = activation_policy(self.config, *valid.shape, self.activation_extra_gib)
         root_logits, root_valid = self.root_head(encoded, valid)

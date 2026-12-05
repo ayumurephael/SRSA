@@ -26,6 +26,7 @@ from .data import REPLACEMENT_EDITION
 from .rank_balance import RANK_BALANCE_VERSION, SHAPE_BALANCE_VERSION, rank_offsets
 from .data import Corpus, atomic_json, build_index, collate, consumption_order, production_edition, selection_subset, validation_halves, MODES
 from .model import ShiftedAttentionModel
+from .throughput import ThroughputMeasurement, fresh_output
 from .replacement_sampling import SAMPLER_VERSION, epoch_budget, is_replacement
 from .resources import ResourceMeter,parameter_ledger
 
@@ -256,8 +257,8 @@ def execution_config(config, profile):
     """Select implementation tile sizes while keeping the saved training contract intact."""
     if profile == "recipe":
         return config
-    if profile != "wide-tiles-v1" or config.system != "F":
-        raise ValueError("wide-tiles-v1 supports the full SRSA system F only")
+    if profile not in ("wide-tiles-v1", "adaptive-remat-v1", "adaptive-lag-v1") or config.system != "F":
+        raise ValueError("wide and adaptive execution profiles support the full SRSA system F only")
     return replace(config, channel_chunk_size=64, source_chunk_size=512,
                    time_chunk_size=256, patch_chunk_size=64)
 
@@ -275,13 +276,24 @@ def run(args):
     rank,world=rank_info()
     config = training_config(args)
     plan = training_plan(args, world, config)
+    probe_updates=getattr(args,"throughput_updates",0)
+    probe_checkpoint=getattr(args,"throughput_from_checkpoint",None)
+    if probe_updates<0 or (probe_checkpoint is not None and not probe_updates):
+        raise ValueError("an explicit probe checkpoint requires a positive --throughput-updates")
+    if probe_updates and args.resume:
+        raise ValueError("use --throughput-from-checkpoint and a fresh probe output")
+    if probe_checkpoint is not None and not probe_checkpoint.is_file():
+        raise FileNotFoundError(probe_checkpoint)
     effective = args.global_batch // world
     edition = None if args.fixture else production_edition(args.dataset)
     balance_config = config if edition == REPLACEMENT_EDITION else None
     meter=ResourceMeter(device,perf_counter())
     if rank==0:
         print(json.dumps({"plan": plan}), flush=True)
-    args.output.mkdir(parents=True,exist_ok=True)
+    if probe_updates:
+        fresh_output(args.output,rank)
+    else:
+        args.output.mkdir(parents=True,exist_ok=True)
     if rank==0:
         for split in ("train","validation","test"):
             build_index(args.dataset/split)
@@ -297,7 +309,8 @@ def run(args):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     runtime_config = execution_config(config, getattr(args, "execution_profile", "recipe"))
-    model=ShiftedAttentionModel(runtime_config).to(device)
+    model=ShiftedAttentionModel(runtime_config,activation_extra_gib=plan["activation_extra_gib_by_rank"][rank],
+                                execution_profile=plan["execution_profile"]).to(device)
     opt=torch.optim.AdamW(model.decay_parameter_groups(.05),lr=3e-4,betas=(.9,.95),eps=1e-8)
     net=DistributedDataParallel(model,device_ids=[local] if device.type=="cuda" else None,
                                 broadcast_buffers=False) if world>1 else model
@@ -314,7 +327,7 @@ def run(args):
         contract["rank_assignment"]=SHAPE_BALANCE_VERSION if balance_config else RANK_BALANCE_VERSION
     if subset is not None:
         contract["selection_subset"]={k:subset[k] for k in ("version","source_windows","selected_windows","id_sha256")}
-    latest=args.output/"latest.pt"
+    latest=probe_checkpoint if probe_checkpoint is not None else args.output/"latest.pt"
     best=args.output/"best.pt"
     cursor=step=empty=0
     best_score=None
@@ -323,7 +336,7 @@ def run(args):
     reconstructed_prefix=0
     counts=np.zeros((129,7,4,3),dtype=np.int64)
     if latest.exists():
-        if not args.resume:
+        if not args.resume and probe_checkpoint is None:
             raise FileExistsError(f"{latest} exists; pass --resume")
         saved=torch.load(latest,map_location="cpu",weights_only=False)
         check_checkpoint_contract(saved,contract)
@@ -373,6 +386,7 @@ def run(args):
     local_exposure=np.zeros_like(counts)
     local_consumed=[]
     session_start_step = step
+    measurement=ThroughputMeasurement(args,device,rank,world,step) if probe_updates else None
     meter.train()
     while step<args.steps:
         step_started = perf_counter()
@@ -450,6 +464,13 @@ def run(args):
                                       mask_statistics=rates,
                                       task_order=["RCA","TSAD"]+(["reconstruction"] if config.aux_reconstruction else []),
                                       sums=sums_logged.tolist(),counts=numbers.tolist(),grad_norm=float(norm))),flush=True)
+        if measurement is not None:
+            if measurement.finished(step,cursor):
+                barrier()
+                if dist.is_initialized():
+                    dist.destroy_process_group()
+                return
+            continue
         select_due = step%args.interval==0 or step==args.steps
         if select_due or (args.recovery_interval and step%args.recovery_interval==0):
             meter.pause_train()
@@ -481,6 +502,8 @@ def run(args):
                        checkpoint_kind="selection" if select_due else "recovery",
                        exposure=counts,contract=contract,consumed_indices=consumed,
                        reconstructed_prefix=reconstructed_prefix,resources=dict(meter.state))
+            if plan["execution_profile"] in ("adaptive-remat-v1","adaptive-lag-v1"):
+                state["activation_extra_gib_by_rank"]=plan["activation_extra_gib_by_rank"]
             if args.balance_ranks and rank==0:
                 state["physical_slots"]=physical_slots
             snapshot=args.output/f"step-{step:06d}.pt"
@@ -555,6 +578,16 @@ def training_plan(args, world, config):
         raise ValueError("global batch must be divisible by world size times physical microbatch")
     if getattr(args,"recovery_interval",0)<0 or (getattr(args,"selection_windows",None) is not None and args.selection_windows<=0):
         raise ValueError("Invalid recovery interval or selection subset size")
+    profile=getattr(args,"execution_profile","recipe")
+    budgets=getattr(args,"activation_extra_gib",None)
+    if budgets is None:
+        budgets=[6 if profile in ("adaptive-remat-v1","adaptive-lag-v1") else 0]
+    if len(budgets)==1:
+        budgets=budgets*world
+    if len(budgets)!=world or any(type(x) is not int or x<0 for x in budgets):
+        raise ValueError("provide one nonnegative activation budget or one per global rank")
+    if profile not in ("adaptive-remat-v1","adaptive-lag-v1") and any(budgets):
+        raise ValueError("activation budgets require an adaptive profile")
     return dict(architecture_id=config.architecture_id,system=args.system,world_size=world,steps=args.steps,
                 warmup_steps=args.warmup,global_batch=args.global_batch,microbatch=args.microbatch,
                 accumulation=args.global_batch//(world*args.microbatch),scheduled_windows=args.steps*args.global_batch,
@@ -565,6 +598,7 @@ def training_plan(args, world, config):
                 defer_final_evaluation=getattr(args,"defer_final_evaluation",False),
                 aux_reconstruction=config.aux_reconstruction,model_config=asdict(config),
                 execution_profile=getattr(args,"execution_profile","recipe"),
+                activation_extra_gib_by_rank=budgets,
                 execution_model_config=asdict(execution_config(config,getattr(args,"execution_profile","recipe"))))
 
 
@@ -592,9 +626,14 @@ def main():
     p.add_argument("--device",default="cuda")
     p.add_argument("--channel-chunk",type=int)
     p.add_argument("--time-chunk",type=int)
-    p.add_argument("--execution-profile",choices=("recipe","wide-tiles-v1"),default="recipe",
-                   help="Select runtime tiles independently of the checkpoint contract; all model weights, "
-                        "precision, masks, losses and checkpointing flags retain their recipe settings.")
+    p.add_argument("--execution-profile",choices=("recipe","wide-tiles-v1","adaptive-remat-v1","adaptive-lag-v1"),default="recipe",
+                   help="Select execution tiles and activation recomputation independently of the training contract.")
+    p.add_argument("--throughput-updates",type=int,default=0,
+                   help="Measure this many ordinary updates, skip selection/checkpoint I/O and exit into a fresh --output.")
+    p.add_argument("--throughput-warmup",type=int,default=5,help="Unmeasured updates before the bounded throughput span.")
+    p.add_argument("--throughput-from-checkpoint",type=Path,help="Read-only initial training checkpoint for a throughput probe.")
+    p.add_argument("--activation-extra-gib",nargs="+",type=int,
+                   help="Spare-memory tier beyond full rematerialization, one shared value or one per global rank.")
     p.add_argument("--system",choices=["F","B","A","H192","H512","Kmerge"],default="F")
     p.add_argument("--stream-width", type=int,
                    help="Width of each stream; full SRSA defaults to 512. The route dimension is width per head.")

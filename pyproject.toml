@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 dependencies = ["torch>=2.5", "numpy>=1.25", "scipy>=1.11", "scikit-learn>=1.4", "pandas>=2.0", "requests>=2.30"]
 
 [project.optional-dependencies]
+lag = ["triton==3.6.0; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 test = ["pytest>=8"]
 industrial = ["openpyxl>=3.1", "xlrd>=2.0"]
 benchmarks = ["statsmodels>=0.14", "matplotlib>=3.7", "tqdm>=4.66"]

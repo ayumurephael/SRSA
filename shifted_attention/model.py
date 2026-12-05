@@ -11,6 +11,7 @@ from torch.utils.checkpoint import checkpoint
 from .attention import MultiHeadAttention, ShiftedChannelAttention, StateLinear, masked_rows
 from .config import ModelConfig
 from .srsa import SoftRoutedChannelAttention
+from .activation_policy import activation_policy
 
 
 class CorrectedProjection(nn.Module):
@@ -56,26 +57,29 @@ def patch_positions(time, row_valid, patch_width, dim):
 
 
 class DualStreamBlock(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, use_lag_vjp=False):
         super().__init__()
         s = cfg.stream_width
         self.time_norm = nn.LayerNorm(s)
         self.time_attention = MultiHeadAttention(s, cfg.temporal_heads)
         self.channel_norm = nn.LayerNorm(s)
         self.channel_attention = (ShiftedChannelAttention(cfg) if cfg.shifted_control
-                                  else SoftRoutedChannelAttention(cfg))
+                                  else SoftRoutedChannelAttention(cfg, use_lag_vjp=use_lag_vjp))
         self.t_ff_norm = nn.LayerNorm(s)
         self.c_ff_norm = nn.LayerNorm(s, bias=False)
         self.t_ff = feed_forward(s)
         self.c_ff = feed_forward(s, bias=False)
 
-    def forward(self, temporal, relational, query_valid, source_visible):
+    def forward(self, temporal, relational, query_valid, source_visible, tile_remat=None):
         time_input = self.time_norm(temporal).flatten(0, 1)
         query = query_valid.flatten(0, 1)
         source = source_visible.flatten(0, 1)
         context = self.time_attention(time_input, time_input, source, query)
         a = masked_rows(temporal + context.reshape_as(temporal), query_valid)
-        evidence = self.channel_attention(self.channel_norm(a), relational, query_valid, source_visible)
+        args = (self.channel_norm(a), relational, query_valid, source_visible)
+        evidence = (self.channel_attention(*args, tile_remat=tile_remat)
+                    if isinstance(self.channel_attention, SoftRoutedChannelAttention)
+                    else self.channel_attention(*args))
         b = masked_rows(relational + evidence, query_valid)
         temporal = masked_rows(a + self.t_ff(self.t_ff_norm(a)), query_valid)
         relational = masked_rows(b + self.c_ff(self.c_ff_norm(b)), query_valid)
@@ -106,12 +110,22 @@ class SeedPool(nn.Module):
 
 
 class SRSA(nn.Module):
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, activation_extra_gib=0, execution_profile=None):
         super().__init__()
         self.config = cfg = config or ModelConfig()
+        if activation_extra_gib < 0:
+            raise ValueError('activation_extra_gib must be nonnegative')
+        self.activation_extra_gib = activation_extra_gib
+        if execution_profile not in (None, "recipe", "wide-tiles-v1", "adaptive-remat-v1", "adaptive-lag-v1"):
+            raise ValueError("Unrecognized model execution profile")
+        self.adaptive_execution = (activation_extra_gib > 0 if execution_profile is None else
+                                   execution_profile in ("adaptive-remat-v1", "adaptive-lag-v1"))
+        if not self.adaptive_execution and activation_extra_gib:
+            raise ValueError("Memory budgets require an adaptive execution profile")
+        use_lag_vjp = execution_profile == "adaptive-lag-v1"
         w, s, d = cfg.patch_width, cfg.stream_width, cfg.final_width
         self.tokenizer = CorrectedProjection(3*w, s)
-        self.blocks = nn.ModuleList(DualStreamBlock(cfg) for _ in range(cfg.blocks))
+        self.blocks = nn.ModuleList(DualStreamBlock(cfg, use_lag_vjp=use_lag_vjp) for _ in range(cfg.blocks))
         self.t_final = nn.LayerNorm(s)
         self.c_final = nn.LayerNorm(s, bias=False)
         self.root_pool = SeedPool(d, cfg.readout_heads, cfg.root_seeds)
@@ -157,6 +171,11 @@ class SRSA(nn.Module):
         ]
 
     def tokenize(self, values, observed, time, channel_valid, row_valid=None):
+        tokens, valid, observed_padded, _ = self._tokenize_with_positions(
+            values, observed, time, channel_valid, row_valid)
+        return tokens, valid, observed_padded
+
+    def _tokenize_with_positions(self, values, observed, time, channel_valid, row_valid):
         if values.ndim != 3 or min(values.shape) < 1 or observed.shape != values.shape:
             raise ValueError("Expected nonempty values and observed tensors [batch,time,channel].")
         b, t, c = values.shape
@@ -179,18 +198,20 @@ class SRSA(nn.Module):
         patch_input = torch.cat((x_patch, obs_patch.to(clean.dtype), row_patch.to(clean.dtype)), dim=-1)
         z = self.tokenizer(patch_input)
         pos = patch_positions(F.pad(time, (0,pad)), rows, w, z.shape[-1])
-        return masked_rows(z + pos[:, None].to(z.dtype), valid), valid, observed_padded
+        return masked_rows(z + pos[:, None].to(z.dtype), valid), valid, observed_padded, pos
 
     def _run(self, fn, *args, rematerialize):
         if rematerialize and self.training and torch.is_grad_enabled():
-            return checkpoint(fn, *args, use_reentrant=False)
+            # These blocks and decoders are deterministic. Mask draws occur in the trainer.
+            return checkpoint(fn, *args, use_reentrant=False, preserve_rng_state=not self.adaptive_execution)
         return fn(*args)
 
     def encode(self, tokens, query_valid, source_visible):
+        policy = activation_policy(self.config, *query_valid.shape, self.activation_extra_gib)
         temporal, relational = tokens, torch.zeros_like(tokens)
         for block in self.blocks:
-            temporal, relational = self._run(block, temporal, relational, query_valid, source_visible,
-                                              rematerialize=self.config.checkpoint_blocks)
+            temporal, relational = self._run(block, temporal, relational, query_valid, source_visible, policy.tile,
+                                              rematerialize=policy.block)
         return masked_rows(torch.cat((self.t_final(temporal), self.c_final(relational)), dim=-1), query_valid)
 
     def root_head(self, encoded, valid):
@@ -215,14 +236,17 @@ class SRSA(nn.Module):
         logits = self.point_score(summarised).reshape(b,p*w)
         return torch.where(valid.any(-1).reshape(b,p*w), logits, 0.0)
 
-    def _reconstruction_sum(self,tokens,valid,selected,values,observed_pad,time,row_valid):
+    def _reconstruction_sum(self,tokens,valid,selected,values,observed_pad,time,row_valid,pos):
         if selected.shape != valid.shape or selected.dtype != torch.bool:
             raise ValueError("reconstruction mask must be boolean [B,C,P]")
         selected = selected & valid
         w, d = self.config.patch_width, self.config.final_width
         pad = (-values.shape[1]) % w
-        rows = torch.ones_like(time,dtype=torch.bool) if row_valid is None else row_valid
-        pos = patch_positions(F.pad(time,(0,pad)),F.pad(rows,(0,pad)),w,tokens.shape[-1])
+        if (pos is None or (torch.is_grad_enabled() and time.requires_grad)
+                or (row_valid is not None and row_valid.dtype != torch.bool)):
+            # Use the original graph for differentiable clocks or noncanonical row masks.
+            rows = torch.ones_like(time,dtype=torch.bool) if row_valid is None else row_valid
+            pos = patch_positions(F.pad(time,(0,pad)),F.pad(rows,(0,pad)),w,tokens.shape[-1])
         masked = (pos[:,None].to(tokens.dtype) + self.mask_embedding.to(tokens.dtype))
         memory = self.encode(torch.where(selected[...,None],masked,tokens), valid, valid & ~selected)[selected]
         observed = observed_pad.unflatten(-1,(-1,w))[selected]
@@ -234,9 +258,10 @@ class SRSA(nn.Module):
             residual = prediction - torch.where(measured,y,0.0).float()
             return torch.where(measured,residual.square(),0.).sum()
         stride = self.config.patch_chunk_size * valid.shape[1]
+        policy = activation_policy(self.config, *valid.shape, self.activation_extra_gib)
         # A zero-length slice still connects all auxiliary parameters to DDP.
         terms = [self._run(reconstruct,memory[i:i+stride],target[i:i+stride],observed[i:i+stride],
-                           rematerialize=self.config.checkpoint_decoder)
+                           rematerialize=policy.decoder)
                  for i in range(0,max(1,len(memory)),stride)]
         return torch.stack(terms).sum()
 
@@ -246,8 +271,14 @@ class SRSA(nn.Module):
         For scores use where(valid, sigmoid(logits), 0), preserving all benchmark
         rows and eligible candidates. time is the physical clock, not a row index.
         """
-        tokens, valid, observed_pad = self.tokenize(values, observed, time, channel_valid, row_valid)
+        if self.adaptive_execution:
+            tokens, valid, observed_pad, pos = self._tokenize_with_positions(
+                values, observed, time, channel_valid, row_valid)
+        else:
+            tokens, valid, observed_pad = self.tokenize(values, observed, time, channel_valid, row_valid)
+            pos = None
         encoded = self.encode(tokens, valid, valid)
+        policy = activation_policy(self.config, *valid.shape, self.activation_extra_gib)
         root_logits, root_valid = self.root_head(encoded, valid)
         w, chunk = self.config.patch_width, self.config.patch_chunk_size
         point_scores = []
@@ -255,7 +286,7 @@ class SRSA(nn.Module):
             stop = min(start + chunk, encoded.shape[2])
             point_scores.append(self._run(self._point_chunk, encoded[:,:,start:stop],
                                           observed_pad[:,:,start*w:stop*w],
-                                          rematerialize=self.config.checkpoint_decoder))
+                                          rematerialize=policy.decoder))
         t = values.shape[1]
         output = {"root_logits": root_logits, "root_valid": root_valid,
                 "anomaly_logits": torch.cat(point_scores, dim=-1)[:, :t],
@@ -264,7 +295,7 @@ class SRSA(nn.Module):
             if not self.config.aux_reconstruction:
                 raise ValueError("the reconstruction control must be enabled in ModelConfig")
             output["reconstruction_sse"] = self._reconstruction_sum(
-                tokens, valid, reconstruction_mask, values, observed_pad, time, row_valid)
+                tokens, valid, reconstruction_mask, values, observed_pad, time, row_valid, pos)
         return output
 
 

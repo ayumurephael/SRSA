@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .attention import StateLinear, accumulation_dtype, bf16_autocast, masked_rows
+from .lag_vjp import read_lag
 
 
 def _slices(length, size):
@@ -117,7 +118,7 @@ def _attention_tile(q, kv, bias, allowed):
 
 class SoftRoutedChannelAttention(nn.Module):
     """One independent SRSA layer. Public inputs/outputs use [B,N,P,s]."""
-    def __init__(self, config):
+    def __init__(self, config, *, use_lag_vjp=False):
         super().__init__()
         s, h, k = config.stream_width, config.relation_heads, config.route_slots
         self.heads, self.slots, self.head_dim = h, k, s // h
@@ -126,6 +127,7 @@ class SoftRoutedChannelAttention(nn.Module):
         self.source_tile = config.source_chunk_size
         self.time_tile = config.time_chunk_size
         self.remat = config.checkpoint_blocks
+        self.use_lag_vjp = use_lag_vjp
         self.merge_slots = config.merge_slots
         if min(s,h,k,self.route_dim,self.channel_tile,self.source_tile,self.time_tile) < 1 or s % h:
             raise ValueError("SRSA requires positive dimensions/tiles and s divisible by relation_heads.")
@@ -151,10 +153,10 @@ class SoftRoutedChannelAttention(nn.Module):
             if isinstance(module, nn.Linear):
                 nn.init.xavier_uniform_(module.weight)
 
-    def _tile_call(self, fn, *args):
+    def _tile_call(self, rematerialize, fn, *args):
         # Each nontrivial tile has its own recomputation boundary. Rematerialising
         # only a full outer layer would retain every tile inside its backward.
-        if self.remat and self.training and torch.is_grad_enabled():
+        if rematerialize and self.training and torch.is_grad_enabled():
             return checkpoint(fn, *args, use_reentrant=False, preserve_rng_state=False)
         return fn(*args)
 
@@ -212,14 +214,14 @@ class SoftRoutedChannelAttention(nn.Module):
         return {"weights":torch.cat(weights,3),"pair_valid":pair,
                 "common_visible_count":torch.cat(counts,1),"candidate_count":pair.sum(-1)}
 
-    def _trajectories(self, score, pair, source, kv):
+    def _trajectories(self, score, pair, source, kv, tile_remat):
         # Return [B,H,I,K,P,2e] plus [B,I,P]. Iterate time and donor channels
         # independently: the local normalisation cannot drop an underflowed donor.
         time_pieces, live_pieces = [], []
         for t in _slices(source.size(1), self.time_tile):
             state = None
             for j in _slices(source.size(2), self.source_tile):
-                part = self._tile_call(_mix_tile, score[...,j], pair[...,j],
+                part = self._tile_call(tile_remat, _mix_tile, score[...,j], pair[...,j],
                                        source[:,t,j], kv[:,:,t,j,:])
                 state = part if state is None else _merge(*state,*part)
             _, mass, num = state
@@ -232,7 +234,7 @@ class SoftRoutedChannelAttention(nn.Module):
             mixed = mixed.mean(dim=3,keepdim=True)
         return mixed, live
 
-    def _read(self, q, kv, live):
+    def _read(self, q, kv, live, tile_remat):
         # Relative bias is indexed only in a tile; clip changes the bias index,
         # never the key eligibility. All slots compete in the same denominator.
         b,h,i,k,p,_ = kv.shape
@@ -245,15 +247,17 @@ class SoftRoutedChannelAttention(nn.Module):
             state = None
             for j in _slices(k*p, self.source_tile):
                 offset = (times[t,None] - source_times[None,j]).clamp(-self.radius,self.radius) + self.radius
-                part = self._tile_call(_attention_tile,q[:,:,:,t],flat[:,:,:,j],
-                                       self.lag_bias[:,offset], visible[...,j])
+                bias = read_lag(self.lag_bias, offset) if self.use_lag_vjp else self.lag_bias[:,offset]
+                part = self._tile_call(tile_remat, _attention_tile,q[:,:,:,t],flat[:,:,:,j],
+                                       bias, visible[...,j])
                 state = part if state is None else _merge(*state,*part)
             _, mass, num = state
             parts.append(num / torch.where(mass > 0, mass, 1.0))
         return torch.cat(parts,dim=3)
 
-    def forward(self, z, c_prev, query_valid, source_visible):
+    def forward(self, z, c_prev, query_valid, source_visible, *, tile_remat=None):
         b,n,p,s = z.shape
+        tile_remat = self.remat if tile_remat is None else tile_remat
         if c_prev.shape != z.shape or query_valid.shape != z.shape[:3] or source_visible.shape != query_valid.shape:
             raise ValueError("Expected [B,N,P,s] streams and [B,N,P] query/source masks.")
         if query_valid.dtype != torch.bool or source_visible.dtype != torch.bool:
@@ -278,8 +282,8 @@ class SoftRoutedChannelAttention(nn.Module):
             tau = F.softplus(self.theta.to(accumulation_dtype(z))) + self.tau_min
             for i in _slices(n,self.channel_tile):
                 scores,pair = self._route_rows(i,ids,rq,rk,source,tau)
-                trajectories, live = self._trajectories(scores,pair,source,kv)
-                y = self._read(q[:,:,:,i].transpose(2,3), trajectories, live)
+                trajectories, live = self._trajectories(scores,pair,source,kv,tile_remat)
+                y = self._read(q[:,:,:,i].transpose(2,3), trajectories, live,tile_remat)
                 output.append(y.permute(0,2,3,1,4).flatten(-2))
         result = torch.cat(output,dim=1) * self.gate_proj(z).sigmoid()
         return masked_rows(self.out_proj(result),query_valid)

@@ -13,36 +13,42 @@ SRSA 对多变量观测窗口同时输出逐点异常分数和逐通道根因排
 | 软路由 | 每头 2 槽，路由投影为 32 维。在异通道共同可见的块上计算可学习逆温度的 log-mean-exp；在每个源时刻对可见邻居重新归一化 |
 | 跨时间读取 | 对所有槽与可见源块联合归一化。有符号的相对位置偏置在 ±8 块处截断；读取范围覆盖整窗。每头逐坐标门在输出投影前作用 |
 | 根因输出 | 每通道用 4 个共享种子沿时间做 PMA，再压缩、跨通道自注意力，生成独立 logit |
-| 异常输出 | 展开至逐点 512 维，2 个种子沿实测通道做 PMA，再压缩并映射成逐点 logit |
-| 参数 | 训练模型 29,509,059。移除训练专用重建头及 mask 向量后 28,982,978 |
+| 异常输出 | 各分辨率共享同一逐点分类头。展开至逐点 512 维后，2 个种子沿实测通道做 PMA，压缩成逐点 logit。正式 TSAD 推理在原时钟上对六个尺度的 Softplus 分数取均值 |
+| 参数 | 完整训练模型 29,509,059。双任务诊断模型 28,982,978。发布版异常检测器 22,413,505，六个尺度共用这些参数 |
 
 计算细节可在 [模型与读出](shifted_attention/model.py)、[分块路由与反向](shifted_attention/srsa.py) 和 [直接计算的数值参照](tests/test_srsa_operator.py) 中定位。关系值可携带上一层的关系状态，路由及时间匹配只从时间流产生。单通道输入的关系流严格为零。
 
-## 安装与模型接口
+## 安装与使用
 
-在 Python 3.10+ 环境安装与设备匹配的 PyTorch，再运行以下命令。分布式训练使用 Linux、CUDA 和 NCCL。
+使用 Python 3.10+ 并安装与设备匹配的 PyTorch。分布式训练使用 Linux、CUDA 和 NCCL。
 
 ```bash
 python -m pip install -e '.[test]'
 python -m pytest -q
 ```
 
-```python
-import torch
-from shifted_attention import ModelConfig, SRSA
+### 从原始观测输出异常分数
 
-net = SRSA(ModelConfig.for_system("F", stream_width=256)).eval()
-x = torch.randn(1, 97, 4)                     # 已按参考段归一化；轴为 B,T,N
-observed = torch.isfinite(x)
-time = torch.arange(97, dtype=torch.float64)[None, :]
-channel_valid = torch.ones(1, 4, dtype=torch.bool)
-with torch.inference_mode():
-    out = net(x, observed, time, channel_valid)
-    point_score = torch.where(out["anomaly_valid"], out["anomaly_logits"].sigmoid(), 0)
-    root_score = torch.where(out["root_valid"], out["root_logits"].sigmoid(), 0)
+`srsa-evaluate detect` 接收按采样顺序排列的数值型 NumPy 数组，形状为 `[时间点, 通道]`。首次运行下载并校验冻结的 SRSA-256 第 16,000 步权重。输出为长度与输入相同的 float64 一维数组，分数越高表示模型给出的异常证据越强。[固定版本权重](https://huggingface.co/ayumurephael/SRSA-256-step16000/resolve/ae5837d89e66a0e1d1acc34e2209f7302ab606cf/srsa-256-step16000.pt)
+
+```bash
+srsa-evaluate detect --input observations.npy --output scores.npy
 ```
 
-变长批次可传入形状为 `[B,T]` 的 `row_valid` 标记填充。测评时按候选集与根因真值的可用性筛选排名。模型的输入只含观测和有效性信息。
+```python
+import numpy as np
+from shifted_attention.evaluation.softplus import SixScaleSoftplus
+
+detector = SixScaleSoftplus.from_pretrained()
+x = np.load("observations.npy", allow_pickle=False)
+scores = detector.decision_function(x)
+```
+
+在本地已有权重时，使用 `--checkpoint srsa-256-step16000.pt` 或 Python 参数 `checkpoint_path=` 指定文件。该模型对完整记录作离线判读，输入只需传感器观测。六个分辨率共用一套权重，窗口内部独立归一化，再将各分辨率的 logit 插值到原时间轴并做 Softplus 融合。TSB-AD-M 官方清单 180 条序列的提交方实测平均 VUS-PR 为 **47.3132%**。[逐步算法与评测命令](BENCHMARKS.md) · [TSB-AD 参评提交](https://github.com/TheDatumOrg/TSB-AD/pull/93)
+
+### 双任务窗口接口
+
+对于已归一化的单个观测窗口，`SRSA.forward(values, observed, time, channel_valid)` 返回逐点 `anomaly_logits`、逐通道 `root_logits` 及各自的有效位。标量观测和实测位的形状均为 `[B,T,N]`，时钟为 `[B,T]`，通道有效位为 `[B,N]`。变长批次可用 `row_valid` 标记补齐的行。根因定位使用 `Predictor.root` 在候选通道上汇总多个窗口的根因概率。[模型前向](shifted_attention/model.py) · [按事件根因定位](BENCHMARKS.md#根因定位)
 
 ## 训练与恢复
 
@@ -90,4 +96,4 @@ python presets/srsa256/run.py --nproc-per-node 6 --execution-profile wide-tiles-
 
 ## 测评
 
-`srsa-evaluate` 严格加载 checkpoint，在干净输入上运行两个诊断头。TSB-AD 面板、TimeRCD 论文协议及按事件根因排名的命令和数据要求见 [评测说明](BENCHMARKS.md)。
+`srsa-evaluate tsb --split M` 使用六尺度 Softplus 对官方多变量面板评分。`srsa-evaluate timercd` 和 `srsa-evaluate rca` 分别运行论文协议和按事件根因排名。数据准备、输入文件格式、历史单尺度推理配方及指标汇总口径见[评测说明](BENCHMARKS.md)。

@@ -11,6 +11,7 @@ import pandas as pd
 
 from .assets import TIMERCD_REV, TSB_REV, digest, save_json, metric_source
 from .inference import Predictor
+from .softplus import RESOLUTIONS, WEIGHTS_SHA256, SixScaleSoftplus
 from .baselines import AuthorTimeRCD, Severity
 from .adapters import segments
 
@@ -116,15 +117,29 @@ def run(args):
     base, out = args.data, args.output
     paper = args.action == "timercd"
     predictor_name = getattr(args,"predictor","shifted")
-    width = args.width or (5000 if paper else (15000 if predictor_name=="author" else 2048))
+    six_scale = not paper and predictor_name == "srsa" and getattr(args, "readout", None) != "single-scale"
+    width = args.width if args.width is not None else (5000 if paper else (15000 if predictor_name=="author" else 2048))
     if predictor_name=="author" and args.stride is not None:
         raise ValueError("Original TimeRCD uses its own nonoverlapping windows; omit --stride")
-    stride = args.stride if args.stride is not None else (width if predictor_name=="author" else width//2)
+    default_stride = min(512, width) if six_scale else (width if predictor_name=="author" else width//2)
+    stride = args.stride if args.stride is not None else default_stride
     splits = ["U","M"] if args.split=="both" else [args.split]
     jobs = [(s,p) for s in splits for p in inventory(base,s,paper)]
     engine = getattr(args,"metric_engine","official")
     period, compute = backend(base,paper,engine)
-    if predictor_name=="author":
+    if six_scale:
+        weight_hash = WEIGHTS_SHA256 if args.checkpoint is None else digest(args.checkpoint)
+        if weight_hash == WEIGHTS_SHA256:
+            predictor = SixScaleSoftplus.from_pretrained(args.checkpoint, device=args.device,
+                                                         window_size=width, step_size=stride)
+        else:
+            # Explicit training snapshots may also contain optimizer state and RNG objects.
+            trained = Predictor(args.checkpoint, args.device)
+            predictor = SixScaleSoftplus(trained.model, window_size=width, step_size=stride)
+        identity = {"predictor": predictor.model.config.architecture_id, "system": predictor.model.config.system,
+                    "checkpoint_sha256": weight_hash, "readout": "six-scale-softplus",
+                    "resolutions": list(RESOLUTIONS), "precision": "bf16-matmul-fp32-state" if predictor.bf16 else "fp32"}
+    elif predictor_name=="author":
         predictor = AuthorTimeRCD(base,args.device,paper,width,args.author_query_rows)
         identity = predictor.identity
     elif predictor_name=="severity":
@@ -157,15 +172,19 @@ def run(args):
         frame = original.dropna()
         x = frame.iloc[:,:-1].to_numpy(dtype=np.float32)
         y = frame["Label"].to_numpy()
-        if not np.isin(y,[0,1]).all() or not 0<=prefix<len(y):
+        if not np.isin(y,[0,1]).all() or (not six_scale and not 0<=prefix<len(y)):
             raise ValueError(f"Invalid label/prefix in {path}")
         start = prefix if paper else 0
-        time = np.arange(len(y),dtype=np.float64)
-        scores, hits = predictor.anomaly(x,time,first=start,ref=x[:prefix] if prefix else None,
-                                         width=width,stride=stride)
+        if six_scale:
+            scores, hits = predictor.score_with_coverage(x)
+        else:
+            time = np.arange(len(y),dtype=np.float64)
+            scores, hits = predictor.anomaly(x,time,first=start,ref=x[:prefix] if prefix else None,
+                                             width=width,stride=stride)
         # The TimeRCD runner passes the entire 2-D data matrix to its period finder.
         # The official TSB-AD runner calls the first-channel period for both U and M.
-        sw = int(period(x if paper else x[:,0:1],rank=1))
+        period_input = frame.iloc[:, :1].to_numpy(dtype=float) if six_scale else (x if paper else x[:,0:1])
+        sw = int(period(period_input, rank=1))
         label = y[start:].astype(int)
         result_file.parent.mkdir(parents=True,exist_ok=True)
         np.savez_compressed(score_file,score=scores,valid_windows=hits,
@@ -191,9 +210,10 @@ def run(args):
             status = "scored" if all(v is not None for v in met.values()) else "official-nonfinite"
         rec = {"identity":descriptor,"file":path.name,"split":split,"dataset":group,"start_row_retained":start,
                "n":len(scores),"positive_rows":int(label.sum()),"without_evidence":int((hits==0).sum()),
-               "normalization":"authors-scored-input" if predictor_name=="author" else
+               "normalization":"per-window-per-channel-median-iqr" if six_scale else
+                               "authors-scored-input" if predictor_name=="author" else
                                ("designated-prefix" if prefix else "history-only"),"period":sw,
-               "reference_positive_rows":int(y[:prefix].sum()),
+               "reference_positive_rows":None if six_scale else int(y[:prefix].sum()),
                "original_rows":len(original),"retained_rows":len(frame),
                "dropped_label_counts":original.loc[~original.index.isin(frame.index),"Label"].value_counts(dropna=False).rename(index=str).to_dict(),
                "metrics":met,"metric_status":status,"official_degenerate":official_degenerate,

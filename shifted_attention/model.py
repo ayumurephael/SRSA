@@ -236,6 +236,23 @@ class SRSA(nn.Module):
         logits = self.point_score(summarised).reshape(b,p*w)
         return torch.where(valid.any(-1).reshape(b,p*w), logits, 0.0)
 
+    def point_head(self, encoded, observed_pad, length, *, rematerialize=False):
+        """Return the point logits and their validity on the unpadded input clock."""
+        width, chunk = self.config.patch_width, self.config.patch_chunk_size
+        parts = []
+        for start in range(0, encoded.shape[2], chunk):
+            stop = min(start + chunk, encoded.shape[2])
+            parts.append(self._run(self._point_chunk, encoded[:, :, start:stop],
+                                   observed_pad[:, :, start*width:stop*width],
+                                   rematerialize=rematerialize))
+        return torch.cat(parts, dim=-1)[:, :length], observed_pad.any(dim=1)[:, :length]
+
+    def anomaly_window(self, values, observed, time, channel_valid):
+        """Clean export path for the shared encoder and point head."""
+        tokens, valid, padded = self.tokenize(values, observed, time, channel_valid)
+        encoded = self.encode(tokens, valid, valid)
+        return self.point_head(encoded, padded, values.shape[1])
+
     def _reconstruction_sum(self,tokens,valid,selected,values,observed_pad,time,row_valid,pos):
         if selected.shape != valid.shape or selected.dtype != torch.bool:
             raise ValueError("reconstruction mask must be boolean [B,C,P]")
@@ -266,10 +283,11 @@ class SRSA(nn.Module):
         return torch.stack(terms).sum()
 
     def forward(self, values, observed, time, channel_valid, row_valid=None, reconstruction_mask=None, *, reconstruction_only=False):
-        """Return logits and validity. Invalid logits are neutral placeholders.
+        """Return the two diagnostic logits and their validity on a single input window.
 
-        For scores use where(valid, sigmoid(logits), 0), preserving all benchmark
-        rows and eligible candidates. time is the physical clock, not a row index.
+        The six-scale detector aligns and fuses the raw point logits across windows.
+        Independent root probabilities use sigmoid on valid channels. Time supplies
+        the window clock, and invalid logits are neutral placeholders.
         """
         if self.adaptive_execution:
             tokens, valid, observed_pad, pos = self._tokenize_with_positions(
@@ -285,17 +303,10 @@ class SRSA(nn.Module):
         encoded = self.encode(tokens, valid, valid)
         policy = activation_policy(self.config, *valid.shape, self.activation_extra_gib)
         root_logits, root_valid = self.root_head(encoded, valid)
-        w, chunk = self.config.patch_width, self.config.patch_chunk_size
-        point_scores = []
-        for start in range(0, encoded.shape[2], chunk):
-            stop = min(start + chunk, encoded.shape[2])
-            point_scores.append(self._run(self._point_chunk, encoded[:,:,start:stop],
-                                          observed_pad[:,:,start*w:stop*w],
-                                          rematerialize=policy.decoder))
-        t = values.shape[1]
+        point_logits, point_valid = self.point_head(encoded, observed_pad, values.shape[1],
+                                                   rematerialize=policy.decoder)
         output = {"root_logits": root_logits, "root_valid": root_valid,
-                "anomaly_logits": torch.cat(point_scores, dim=-1)[:, :t],
-                "anomaly_valid": observed_pad.any(dim=1)[:, :t]}
+                  "anomaly_logits": point_logits, "anomaly_valid": point_valid}
         if reconstruction_mask is not None:
             if not self.config.aux_reconstruction:
                 raise ValueError("the reconstruction control must be enabled in ModelConfig")
